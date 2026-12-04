@@ -120,4 +120,16 @@ class LnoriChaptersTest {
             names,
         )
     }
+
+    @Test
+    fun `names stored by the previous version get counters and fixed names stay as they are`() {
+        val stored = listOf("Vol. 14 - Interlude", "Vol. 14 - Chapter 5: A test chapter.", "Vol. 14 - Interlude", "Vol. 14 - Interlude")
+        val fixed = LnoriChapters.uniqueNames(stored)
+
+        assertEquals(
+            listOf("Vol. 14 - Interlude", "Vol. 14 - Chapter 5: A test chapter.", "Vol. 14 - Interlude (2)", "Vol. 14 - Interlude (3)"),
+            fixed,
+        )
+        assertEquals(fixed, LnoriChapters.uniqueNames(fixed))
+    }
 }

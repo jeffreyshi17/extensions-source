@@ -656,6 +656,8 @@ abstract class Lnori :
                 async {
                     existingByPath[volume.path]
                         ?.takeIf { stored -> stored.any { '#' in it.url } && stored.all { LnoriChapters.isPartOf(it.chapter_number, base) } }
+                        ?.sortedBy { it.chapter_number }
+                        ?.also { stored -> LnoriChapters.uniqueNames(stored.map { it.name }).forEachIndexed { i, name -> stored[i].name = name } }
                         ?: fetchPermits.withPermit {
                             LnoriChapters.chapters(volume, base, fetchBook(volume.path)).map { it.toSChapter() }
                         }

@@ -41,17 +41,26 @@ object LnoriChapters {
         val label = volumeLabel(volume.name)
         if (book.parts.size <= 1) return listOf(Chapter(volume.path, label, base))
 
-        // Some volumes repeat a TOC title (Vol. 14 has three "Interlude"s). The app names download
-        // folders after the chapter name, so repeats get a counter to keep every name unique.
-        val seen = mutableMapOf<String, Int>()
+        val names = uniqueNames(book.parts.take(MAX_PARTS).map { "$label - ${partTitle(it.title)}" })
         return book.parts.take(MAX_PARTS).mapIndexed { index, part ->
-            val title = partTitle(part.title)
-            val count = seen.merge(title, 1, Int::plus)!!
             Chapter(
                 url = part.anchor?.let { "${volume.path}#$it" } ?: volume.path,
-                name = if (count == 1) "$label - $title" else "$label - $title ($count)",
+                name = names[index],
                 number = base + index * PART_STEP,
             )
+        }
+    }
+
+    /**
+     * Some volumes repeat a TOC title (Vol. 13 has seven "Interlude"s), and apps name download
+     * folders after the chapter name, so later repeats get a counter. Names that are already unique
+     * are unchanged, so this also fixes chapters stored by an earlier version without renaming others.
+     */
+    fun uniqueNames(names: List<String>): List<String> {
+        val seen = mutableMapOf<String, Int>()
+        return names.map { name ->
+            val count = seen.merge(name, 1, Int::plus)!!
+            if (count == 1) name else "$name ($count)"
         }
     }
 
