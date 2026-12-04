@@ -6,7 +6,7 @@ plugins {
 
 keiyoushi {
     name = "Lnori"
-    versionCode = 11
+    versionCode = 12
     contentWarning = ContentWarning.SAFE
     libVersion = "1.6"
 
@@ -20,4 +20,23 @@ keiyoushi {
         host("lnori.com")
         path("/series/..*")
     }
+}
+
+android {
+    sourceSets {
+        named("test") {
+            kotlin.directories.add("test/kotlin")
+            resources.directories.add("test/resources")
+        }
+    }
+}
+
+dependencies {
+    testImplementation(libs.junit)
+    testImplementation(libs.bundles.common)
+}
+
+// The @Source processor only applies to the extension itself; unit test sources have no @Source class.
+tasks.matching { it.name.startsWith("ksp") && it.name.endsWith("UnitTestKotlin") }.configureEach {
+    enabled = false
 }

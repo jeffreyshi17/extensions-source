@@ -20,6 +20,12 @@ import keiyoushi.source.KeiSource
 import keiyoushi.utils.SlugPath
 import keiyoushi.utils.getPreferences
 import keiyoushi.utils.jsonInstance
+import keiyoushi.utils.parseAs
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -32,6 +38,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -398,13 +405,8 @@ abstract class Lnori :
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         var novels = loadAllNovels()
 
-        if (query.isNotBlank()) {
-            val queryLower = query.lowercase()
-            novels = novels.filter { novel ->
-                novel.title.lowercase().contains(queryLower) ||
-                    novel.author.lowercase().contains(queryLower) ||
-                    novel.description.lowercase().contains(queryLower)
-            }
+        novels = LnoriSearch.filter(query, novels) {
+            LnoriSearch.Fields(it.title, it.author, it.tags, it.description)
         }
 
         filters.forEach { filter ->
@@ -479,16 +481,18 @@ abstract class Lnori :
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        // Details and the chapter/volume list both live on the same novel page - fetch it once.
-        val response = client.get(buildMangaDetailsUrl(manga), headers, Fetch.DOCUMENT)
-        val requestUrl = response.request.url
-        val document = response.asJsoup()
+        // Details and the volume list both live in the series page's JSON-LD - fetch it once.
+        val series = fetchSeries(buildMangaDetailsUrl(manga))
 
-        val updatedManga = if (fetchDetails) parseMangaDetails(document) else manga
-        val updatedChapters = if (fetchChapters) parseChapterList(document, requestUrl) else chapters
+        val updatedManga = if (fetchDetails) series.toSManga() else manga
+        val updatedChapters = if (fetchChapters) fetchChapterList(series, chapters) else chapters
 
         return SMangaUpdate(updatedManga, updatedChapters)
     }
+
+    private suspend fun fetchSeries(url: String): SeriesDto = client.get(url, headers, Fetch.DOCUMENT).asJsoup().parseSeries()
+
+    private fun Document.parseSeries(): SeriesDto = selectFirst("script[type=application/ld+json]")!!.data().parseAs()
 
     override fun getMangaUrl(manga: SManga): String = mangaPathTemplate.absolute(baseUrl, manga.url)
 
@@ -496,66 +500,7 @@ abstract class Lnori :
         val manga = SManga.create().apply { this.url = mangaPathTemplate.slug(url.encodedPath) }
         val response = client.get(buildMangaDetailsUrl(manga), headers, Fetch.DOCUMENT, ensureSuccess = false)
         if (!response.isSuccessful) return null
-        return parseMangaDetails(response.asJsoup()).apply { this.url = manga.url }
-    }
-
-    private fun parseMangaDetails(document: Document): SManga = SManga.create().apply {
-        // Title: try multiple selectors
-        title = document.selectFirst(
-            "h1.s-title, h1.series-title, h1[class*=title], h1[class*=series], h1",
-        )?.text() ?: ""
-
-        author = document.selectFirst("p.author, .author, [itemprop='author'], [class*=author]")
-            ?.text()
-            ?.removePrefix("Author:")?.trim()
-
-        // Selectors tried in priority order (not a single comma-list): a merged selector list
-        // returns jsoup's first DOM-order match across ALL of them, and this page's <header>
-        // (which appears before the cover in the DOM) has its own hidden, src-less
-        // `.user-avatar-img` that happens to match the "header img" fallback - so a single
-        // selectFirst grabs that empty avatar instead of the real cover.
-        val coverSelectors = listOf(
-            "figure.cover-wrap img",
-            ".cover img",
-            "img[class*=cover]",
-            "img[alt*=cover i]",
-            ".series-cover img",
-            "picture img",
-            "figure img",
-            "header img",
-        )
-        thumbnail_url = coverSelectors.firstNotNullOfOrNull { selector ->
-            document.select(selector).firstNotNullOfOrNull { it.imageUrl() }
-        }?.let { resolveImageUrl(it) }
-
-        description = document.selectFirst(
-            "p.description, .series-description, .synopsis, [itemprop='description'], " +
-                ".desc, .summary, [class*=description], [class*=synopsis]",
-        )?.text() ?: run {
-            // Fallback: find paragraph with >80 chars that's likely the description
-            document.select("p").firstOrNull { it.text().length > 80 }?.text()
-        }
-
-        // Genres/Tags
-        genre = document.select(
-            "nav.tags-box a.tag, .tags a, .genre-tag, a[class*=tag], " +
-                "[class*=genre] a, [class*=tag] a",
-        )
-            .map { it.text() }
-            .filter { it.isNotEmpty() }
-            .joinToString()
-            .ifEmpty { null }
-
-        // Status
-        val statusText = document.selectFirst(".status, [data-status], [class*=status]")
-            ?.text()?.lowercase()
-        status = when {
-            statusText == null -> SManga.UNKNOWN
-            statusText.contains("complet") -> SManga.COMPLETED
-            statusText.contains("ongoing") || statusText.contains("publishing") -> SManga.ONGOING
-            statusText.contains("hiatus") -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
-        }
+        return response.asJsoup().parseSeries().toSManga().apply { this.url = manga.url }
     }
 
     /** Parse the Lnori /library page which contains all series as <article class="card"> */
@@ -688,142 +633,61 @@ abstract class Lnori :
         }
     }
 
-    // ======================== Chapters (Volumes) ========================
+    // ======================== Chapters ========================
 
-    private fun parseChapterList(document: Document, requestUrl: HttpUrl): List<SChapter> {
-        val chapters = mutableListOf<SChapter>()
+    /**
+     * One chapter per TOC entry of every volume, newest first. A volume's TOC is only on its book
+     * page (up to ~700 KB), so volumes whose split chapters are already stored with matching numbers
+     * are kept as they are instead of being fetched again on every library update.
+     */
+    private suspend fun fetchChapterList(series: SeriesDto, existing: List<SChapter>): List<SChapter> {
+        val volumes = series.hasPart.map { LnoriChapters.Volume(it.name, it.url.toHttpUrl().encodedPath) }
+        val bases = LnoriChapters.volumeBases(volumes)
+        val existingByPath = existing.groupBy { it.url.substringBefore('#') }
+        val fetchPermits = Semaphore(2)
 
-        // URL format: /series/{novelId}/{slug}  e.g. /series/3336/mushoku-tensei-...
-        val pathSegments = requestUrl.pathSegments.filter { it.isNotEmpty() }
-        val novelId = pathSegments.getOrNull(1) ?: pathSegments.firstOrNull() ?: ""
-        val novelSlug = pathSegments.lastOrNull() ?: novelId
-        val basePath = requestUrl.encodedPath.trimEnd('/')
-
-        // STRATEGY 1: Volume/chapter cards � broad selector
-        val cards = document.select(
-            "div.vol-grid article, " +
-                ".volumes-list article, " +
-                ".chapter-list li, " +
-                "article[class*=card], " +
-                "ul.volumes li, " +
-                ".vol-grid > *, " +
-                "[class*=vol-grid] article, " +
-                "[class*=volume] article, " +
-                "[class*=volume] li",
-        )
-
-        if (cards.isNotEmpty()) {
-            cards.forEachIndexed { index, card ->
-                val link = card.selectFirst("figure a, h3.c-title a, h3 a, h2 a, a[href]") ?: return@forEachIndexed
-                val href = link.attr("href")
-                if (href.isBlank()) return@forEachIndexed
-
-                val titleText = card.selectFirst("h3.c-title a, h3 a, .c-title, h3, h2, .card-title")
-                    ?.text() ?: link.text()
-
-                val volumeNum = Regex("""(?:vol(?:ume)?\.?\s*|#|v)?\s*(\d+)""", RegexOption.IGNORE_CASE)
-                    .find(titleText)?.groupValues?.get(1)?.toIntOrNull() ?: (index + 1)
-                val subtitle = card.selectFirst("p.card-sub, .subtitle, p.card-description, p")
-                    ?.text() ?: ""
-
-                val chapterUrl = when {
-                    href.startsWith("http") -> href.removePrefix(baseUrl)
-                    href.startsWith("/") -> href
-                    else -> "/$href".replace("//", "/")
-                }
-
-                chapters.add(
-                    SChapter.create().apply {
-                        url = chapterUrl
-                        name = if (subtitle.isNotEmpty() && subtitle != titleText) {
-                            "Volume $volumeNum: $subtitle"
-                        } else {
-                            titleText.ifEmpty { "Volume $volumeNum" }
+        return coroutineScope {
+            volumes.zip(bases).map { (volume, base) ->
+                async {
+                    existingByPath[volume.path]
+                        ?.takeIf { stored -> stored.any { '#' in it.url } && stored.all { LnoriChapters.isPartOf(it.chapter_number, base) } }
+                        ?: fetchPermits.withPermit {
+                            LnoriChapters.chapters(volume, base, fetchBook(volume.path)).map { it.toSChapter() }
                         }
-                        chapter_number = volumeNum.toFloat()
-                    },
-                )
-            }
-        }
-
-        // STRATEGY 2: Try JSON-LD / embedded JSON with volume data
-        if (chapters.isEmpty()) {
-            val jsonLd = document.selectFirst("script[type='application/ld+json']")
-            if (jsonLd != null) {
-                try {
-                    val obj = jsonInstance.parseToJsonElement(jsonLd.html().trim()).jsonObject
-                    val hasPart = obj["hasPart"]?.jsonArray ?: obj["bookEdition"]?.jsonArray
-                    hasPart?.forEachIndexed { index, elem ->
-                        try {
-                            val part = elem.jsonObject
-                            val partName = part["name"]?.jsonPrimitive?.contentOrNull ?: "Volume ${index + 1}"
-                            val partUrl = part["url"]?.jsonPrimitive?.contentOrNull
-                                ?.removePrefix(baseUrl) ?: return@forEachIndexed
-                            chapters.add(
-                                SChapter.create().apply {
-                                    url = partUrl
-                                    name = partName
-                                    chapter_number = (index + 1).toFloat()
-                                },
-                            )
-                        } catch (_: Exception) {}
-                    }
-                } catch (_: Exception) {}
-            }
-        }
-
-        // STRATEGY 3: Any link inside the current page that goes deeper
-        if (chapters.isEmpty()) {
-            val seen = mutableSetOf<String>()
-            document.select("a[href]").forEach { link ->
-                val href = link.attr("href")
-                // Match links like /series/3336/mushoku-tensei/1/ or /series/3336/mushoku-tensei/volume-1/
-                if (href.startsWith(basePath + "/") || href.startsWith(basePath.trimEnd('/') + "/")) {
-                    val childPath = if (href.startsWith("/")) href else "/$href"
-                    if (seen.add(childPath)) {
-                        val title = link.text().ifEmpty {
-                            link.attr("title").trim().ifEmpty {
-                                "Volume ${seen.size}"
-                            }
-                        }
-                        val numMatch = Regex("""(\d+)""").findAll(childPath).lastOrNull()
-                        val num = numMatch?.groupValues?.get(1)?.toFloatOrNull() ?: seen.size.toFloat()
-                        chapters.add(
-                            SChapter.create().apply {
-                                url = childPath
-                                name = title
-                                chapter_number = num
-                            },
-                        )
-                    }
                 }
-            }
-        }
+            }.awaitAll()
+        }.flatten().reversed()
+    }
 
-        return chapters.distinctBy { it.url }.reversed()
+    private fun LnoriChapters.Chapter.toSChapter() = SChapter.create().also {
+        it.url = url
+        it.name = name
+        it.chapter_number = number
+    }
+
+    /** Book pages are whole volumes; keep the last couple parsed so reading through one fetches it once. */
+    private val bookCache = object : LinkedHashMap<String, LnoriBook>(BOOK_CACHE_SIZE, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LnoriBook>) = size > BOOK_CACHE_SIZE
+    }
+
+    private suspend fun fetchBook(path: String): LnoriBook {
+        synchronized(bookCache) { bookCache[path] }?.let { return it }
+        val book = LnoriBook.parse(client.get(baseUrl + path, headers, Fetch.DOCUMENT).asJsoup())
+        synchronized(bookCache) { bookCache[path] = book }
+        return book
     }
 
     // ======================== Pages ========================
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> = listOf(Page(0, chapter.url))
+    override suspend fun getPageList(chapter: SChapter): List<Page> = listOf(Page(0, baseUrl + chapter.url))
 
     // ======================== Novel Content ========================
 
     override suspend fun fetchPageText(page: Page): String {
-        val url = if (page.url.startsWith("http")) page.url else baseUrl + page.url
-        val response = client.get(url, headers, Fetch.DOCUMENT)
-        val document = response.asJsoup()
-
-        // Extract the main content container and return its HTML directly
-        val mainContent = document.selectFirst("main#main-content, main, article.content-body, .reader-content, .content")
-
-        return if (mainContent != null) {
-            mainContent.html()
-        } else {
-            // Fallback: extract all chapter sections
-            val sections = document.select("section.chapter, .chapter-section, article.chapter")
-            sections.html()
-        }
+        val url = (if (page.url.startsWith("http")) page.url else baseUrl + page.url).toHttpUrl()
+        val part = fetchBook(url.encodedPath).partFor(url.fragment)
+            ?: throw Exception("Section ${url.fragment} not found in ${url.encodedPath}")
+        return part.html
     }
 
     // ======================== Filters ========================
@@ -886,6 +750,7 @@ abstract class Lnori :
 
     companion object {
         private const val DAY_MILLIS = 24 * 60 * 60 * 1000L
+        private const val BOOK_CACHE_SIZE = 2
         private const val LIBRARY_CACHE_KEY = "lnori_library_cache"
         private const val LIBRARY_CACHE_TIME_KEY = "lnori_library_cache_time"
         private const val FILTERS_TAGS_KEY = "lnori_tags_cache"
