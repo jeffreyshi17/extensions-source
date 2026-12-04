@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.novelextension.en.lnori
 import android.content.SharedPreferences
 import androidx.preference.PreferenceScreen
 import androidx.preference.SwitchPreferenceCompat
+import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.NovelSource
 import eu.kanade.tachiyomi.source.model.Filter
@@ -39,6 +40,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -496,6 +498,9 @@ abstract class Lnori :
 
     override fun getMangaUrl(manga: SManga): String = mangaPathTemplate.absolute(baseUrl, manga.url)
 
+    // SManga.url is a bare slug, so the stock baseUrl + manga.url (used by apps for related titles) loses its "/".
+    override fun mangaDetailsRequest(manga: SManga): Request = GET(getMangaUrl(manga), headers)
+
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         val manga = SManga.create().apply { this.url = mangaPathTemplate.slug(url.encodedPath) }
         val response = client.get(buildMangaDetailsUrl(manga), headers, Fetch.DOCUMENT, ensureSuccess = false)
@@ -641,7 +646,7 @@ abstract class Lnori :
      * are kept as they are instead of being fetched again on every library update.
      */
     private suspend fun fetchChapterList(series: SeriesDto, existing: List<SChapter>): List<SChapter> {
-        val volumes = series.hasPart.map { LnoriChapters.Volume(it.name, it.url.toHttpUrl().encodedPath) }
+        val volumes = LnoriChapters.volumes(series.hasPart)
         val bases = LnoriChapters.volumeBases(volumes)
         val existingByPath = existing.groupBy { it.url.substringBefore('#') }
         val fetchPermits = Semaphore(2)

@@ -101,4 +101,23 @@ class LnoriChaptersTest {
         assertEquals("Vol. 3", chapters[0].name)
         assertEquals(3f, chapters[0].number)
     }
+
+    @Test
+    fun `repeated TOC titles get a counter so chapter names stay unique`() {
+        val parts = listOf("Front Matter", "Interlude", "1 A test chapter.", "Interlude", "Interlude").mapIndexed { i, title ->
+            LnoriBook.Part(if (i == 0) null else "page0$i", title, "", listOf("page0$i"))
+        }
+        val names = LnoriChapters.chapters(LnoriChapters.Volume("Volume 14", "/book/14/x"), 14f, LnoriBook(parts)).map { it.name }
+
+        assertEquals(
+            listOf(
+                "Vol. 14 - Front Matter",
+                "Vol. 14 - Interlude",
+                "Vol. 14 - Chapter 1: A test chapter.",
+                "Vol. 14 - Interlude (2)",
+                "Vol. 14 - Interlude (3)",
+            ),
+            names,
+        )
+    }
 }
